@@ -2,6 +2,7 @@
 output/
 *.mp4
 *.avi
+*.pt
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
