@@ -9,11 +9,25 @@ import imagehash
 PHASH_THRESHOLD = 8       # max hamming distance to call two crops "same vehicle"
 CENTROID_THRESHOLD = 80   # pixels
 TIME_THRESHOLD = 30       # seconds
+IOU_THRESHOLD = 0.30      # min bbox IoU to merge (catches large vehicles where centroid shift > 80px)
 
 
 def _centroid(bbox: list[float]) -> tuple[float, float]:
     x1, y1, x2, y2 = bbox
     return (x1 + x2) / 2, (y1 + y2) / 2
+
+
+def _iou(b1: list[float], b2: list[float]) -> float:
+    ix1 = max(b1[0], b2[0])
+    iy1 = max(b1[1], b2[1])
+    ix2 = min(b1[2], b2[2])
+    iy2 = min(b1[3], b2[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter == 0.0:
+        return 0.0
+    a1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+    a2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+    return inter / (a1 + a2 - inter)
 
 
 def _centroid_dist(b1: list[float], b2: list[float]) -> float:
@@ -90,6 +104,11 @@ def dedup(violations: list[dict], crops_dir: str) -> list[dict]:
                 if (hashes[i] - hashes[j]) <= PHASH_THRESHOLD:
                     uf.union(i, j)
                     continue
+
+            # Secondary: bbox overlap (robust for large vehicles where centroid shift > threshold)
+            if _iou(violations[i]["bbox"], violations[j]["bbox"]) >= IOU_THRESHOLD:
+                uf.union(i, j)
+                continue
 
             # Fallback: spatio-temporal proximity
             dist = _centroid_dist(violations[i]["bbox"], violations[j]["bbox"])

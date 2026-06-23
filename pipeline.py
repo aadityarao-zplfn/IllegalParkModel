@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from detector import VehicleDetector
-from sort_tracker import SORTTracker
+from trackers import make_tracker
 from zone_checker import PixelZoneChecker, Zone
 from violations import ViolationTracker, Violation
 from dedup_violations import dedup
@@ -59,7 +59,11 @@ def run_pipeline(
     checker: PixelZoneChecker,
     no_parking_dwell_sec: float = 5.0,
     footpath_dwell_sec: float = 3.0,
+    velocity_threshold: float = 5.0,
     progress_callback: Optional[Callable[[float], None]] = None,
+    tracker_backend: str = "sort",
+    reid_threshold: float = 0.3,
+    det_conf: float = 0.35,
 ) -> tuple[list[dict], list[dict], list[np.ndarray]]:
     """
     Run the full detection → tracking → zone → violation pipeline.
@@ -79,12 +83,13 @@ def run_pipeline(
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    detector = VehicleDetector()
-    tracker = SORTTracker()
+    detector = VehicleDetector(conf_threshold=det_conf)
+    tracker = make_tracker(tracker_backend, reid_threshold=reid_threshold)
     vio_tracker = ViolationTracker(
         fps=fps,
         no_parking_dwell_sec=no_parking_dwell_sec,
         footpath_dwell_sec=footpath_dwell_sec,
+        velocity_threshold=velocity_threshold,
     )
 
     violations_out: list[dict] = []
@@ -98,10 +103,16 @@ def run_pipeline(
             break
 
         detections = detector.detect(frame)
-        tracks = tracker.update(detections)
+        tracks = tracker.update(detections, frame)
 
+        active_ids: set[int] = set()
         for t in tracks:
-            new_viols = vio_tracker.update(t["id"], t["bbox"], frame_idx, checker)
+            active_ids.add(t["id"])
+            new_viols = vio_tracker.update(
+                t["id"], t["bbox"], frame_idx, checker,
+                vcx=t.get("vcx", 0.0),
+                vcy=t.get("vcy", 0.0),
+            )
             for v in new_viols:
                 crop_path = _save_crop(frame, v.bbox, v.track_id, v.violation_type, v.frame_index)
                 violations_out.append({
@@ -114,11 +125,12 @@ def run_pipeline(
                 })
                 fired_track_ids.add(v.track_id)
 
+        vio_tracker.end_frame(active_ids, frame_idx)
+
         annotated = frame.copy()
         _draw_zones(annotated, checker)
         _draw_tracks(annotated, tracks, fired_track_ids)
 
-        # Label fired violations on frame
         for vd in violations_out:
             if vd["frame_index"] == frame_idx:
                 x1, y1 = int(vd["bbox"][0]), int(vd["bbox"][1])
@@ -135,7 +147,6 @@ def run_pipeline(
 
     cap.release()
 
-    # Post-process: collapse duplicate track-ID fragments into single entries
     deduped = dedup(violations_out, str(CROPS_DIR))
 
     with open(OUTPUT_DIR / "violations_raw.json", "w") as f:

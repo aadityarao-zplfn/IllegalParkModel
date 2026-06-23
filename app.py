@@ -95,6 +95,21 @@ with st.sidebar:
     st.caption("How long a vehicle must sit in a no-parking zone before flagging.")
     st.divider()
     st.caption("Footpath dwell: 3 s  |  Crossing overlap: 15%  |  Crossing frames: 2")
+    st.divider()
+    tracker_backend = "sort"
+    reid_threshold = 0.3
+    st.divider()
+    velocity_threshold = st.slider(
+        "Motion filter (px/frame, 0 = off)",
+        min_value=0, max_value=30, value=5, step=1,
+        help="Moving vehicles above this speed pause their dwell timer instead of accumulating time.",
+    )
+    st.divider()
+    det_conf = st.slider(
+        "Detection confidence",
+        min_value=0.15, max_value=0.60, value=0.35, step=0.05,
+        help="Lower to catch partially visible corner/edge vehicles; higher to reduce false positives.",
+    )
 
 # ── Title ─────────────────────────────────────────────────────────────────────
 st.title("Illegal Parking Detection")
@@ -169,7 +184,6 @@ if st.session_state["sample_frame"] is not None:
     # Zone labels
     n_objects = 0
     labels: list[str] = []
-    ZONE_OPTIONS = ["footpath", "no_parking_zone", "crossing"]
 
     raw = canvas_result if not isinstance(canvas_result, type) else None
     if raw is not None and raw.json_data:
@@ -180,10 +194,10 @@ if st.session_state["sample_frame"] is not None:
         st.markdown(f"**Label your {n_objects} zone(s):**")
         label_cols = st.columns(min(n_objects, 4))
         for i in range(n_objects):
-            lbl = label_cols[i % len(label_cols)].selectbox(
-                f"Zone {i+1}", ZONE_OPTIONS, key=f"zlabel_{i}"
+            label_cols[i % len(label_cols)].selectbox(
+                f"Zone {i+1}", ["Illegal Parking"], key=f"zlabel_{i}"
             )
-            labels.append(lbl)
+            labels.append("footpath")  # backend zone label unchanged
     else:
         st.caption("No zones drawn yet.")
 
@@ -208,7 +222,11 @@ if st.session_state["sample_frame"] is not None:
                     st.session_state["video_path"],
                     checker,
                     no_parking_dwell_sec=float(no_parking_dwell),
+                    velocity_threshold=float(velocity_threshold),
                     progress_callback=lambda f: bar.progress(min(f, 1.0)),
+                    tracker_backend=tracker_backend,
+                    reid_threshold=reid_threshold,
+                    det_conf=float(det_conf),
                 )
 
             bar.progress(1.0, text="Done!")
@@ -216,13 +234,17 @@ if st.session_state["sample_frame"] is not None:
             st.session_state["raw_violation_count"] = len(raw_violations)
             st.session_state["annotated_frames"] = annotated_frames
             st.session_state["run_complete"] = True
-            st.success(f"Done — {len(violations)} unique violation(s) found. Scroll down for results.")
+            _shown = sum(1 for v in violations if v.get("duplicate_count", 1) > 1)
+            st.success(f"Done — {_shown} unique violation(s) found. Scroll down for results.")
 
 # ═════════════════════════════════════════════════════════════════════════════
 # STEP 3 — Results  (only shown after run)
 # ═════════════════════════════════════════════════════════════════════════════
 if st.session_state["run_complete"]:
-    violations = st.session_state["violations"]
+    violations = [
+        v for v in st.session_state["violations"]
+        if v.get("duplicate_count", 1) > 1
+    ]
     raw_count = st.session_state.get("raw_violation_count", len(violations))
     annotated_frames = st.session_state["annotated_frames"]
 
@@ -230,11 +252,9 @@ if st.session_state["run_complete"]:
     st.header("Step 3 — Results")
 
     # Summary metrics
-    col_a, col_b, col_c, col_d = st.columns(4)
+    col_a, col_b = st.columns(2)
     col_a.metric("Unique Violations", len(violations))
-    col_b.metric("Footpath Parking",  sum(1 for v in violations if v["violation_type"] == "footpath_parking"))
-    col_c.metric("No-Parking Zone",   sum(1 for v in violations if v["violation_type"] == "no_parking_zone"))
-    col_d.metric("Blocking Crossing", sum(1 for v in violations if v["violation_type"] == "blocking_crossing"))
+    col_b.metric("Illegal Parking",   sum(1 for v in violations if v["violation_type"] == "footpath_parking"))
     st.caption(f"Unique vehicles flagged: **{len({v['track_id'] for v in violations})}**")
 
     # Dedup stat line
@@ -261,17 +281,21 @@ if st.session_state["run_complete"]:
 
         # Human-readable "seen N times" label for the table
         df["seen"] = df["duplicate_count"].apply(
-            lambda n: f"seen {n}x" if n > 1 else ""
+            lambda n: f"seen {(n or 1)}x"
         )
 
         vtype_filter = st.multiselect(
             "Filter by type",
-            options=["footpath_parking", "no_parking_zone", "blocking_crossing"],
-            default=["footpath_parking", "no_parking_zone", "blocking_crossing"],
+            options=["Illegal Parking"],
+            default=["Illegal Parking"],
         )
-        df_f = df[df["violation_type"].isin(vtype_filter)] if vtype_filter else df
+        _display_to_type = {"Illegal Parking": "footpath_parking"}
+        _selected_types = [_display_to_type[d] for d in vtype_filter if d in _display_to_type]
+        df_f = df[df["violation_type"].isin(_selected_types)] if _selected_types else df
+        display_df = df_f.copy()
+        display_df["violation_type"] = display_df["violation_type"].replace({"footpath_parking": "Illegal Parking"})
         st.dataframe(
-            df_f[["track_id", "violation_type", "timestamp_sec", "frame_index", "seen"]],
+            display_df[["track_id", "violation_type", "timestamp_sec", "frame_index", "seen"]],
             use_container_width=True,
         )
 
@@ -285,9 +309,10 @@ if st.session_state["run_complete"]:
                 dup = int(row.get("duplicate_count", 1))
                 badge = f" ✕{dup}" if dup > 1 else ""
                 if cp and os.path.exists(cp):
+                    _vtype_label = "Illegal Parking" if row["violation_type"] == "footpath_parking" else row["violation_type"]
                     tcols[i % n_cols].image(
                         Image.open(cp),
-                        caption=f"ID:{row['track_id']} {row['violation_type']}{badge}",
+                        caption=f"ID:{row['track_id']} {_vtype_label}{badge}",
                         use_container_width=True,
                     )
                 else:

@@ -173,7 +173,12 @@ class SORTTracker:
             surviving.append(t)
             if t.hit_streak >= self.min_hits or t.time_since_update == 0:
                 bbox = t.get_bbox()
-                results.append({"id": t.id, "bbox": bbox.tolist()})
+                results.append({
+                    "id": t.id,
+                    "bbox": bbox.tolist(),
+                    "vcx": float(t.x[4]),
+                    "vcy": float(t.x[5]),
+                })
         self.trackers = surviving
         return results
 
